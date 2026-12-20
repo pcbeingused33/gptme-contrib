@@ -2329,7 +2329,7 @@ class Indexer:
                 continue
 
             rel_path = f.relative_to(path).as_posix()
-            if not _glob_match_path(rel_path, glob_pattern):
+            if not _glob_match_path(rel_path, glob_pattern.replace(os.sep, "/")):
                 continue
 
             # Resolve symlinks to target

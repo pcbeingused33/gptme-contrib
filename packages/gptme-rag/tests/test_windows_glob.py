@@ -31,6 +31,28 @@ def test_get_valid_files_matches_pattern_with_windows_separators(tmp_path, monke
     assert files == {nested.resolve()}
 
 
+def test_get_valid_files_normalizes_backslash_glob_pattern_on_windows(tmp_path, monkeypatch):
+    """Native Windows glob patterns like src\\**\\*.py must match POSIX rel_path."""
+    nested = tmp_path / "src" / "pkg" / "foo.py"
+    nested.parent.mkdir(parents=True)
+    nested.write_text("print('foo')\n", encoding="utf-8")
+
+    relative_to = Path.relative_to
+
+    def windows_relative_to(self, *args, **kwargs):
+        return PureWindowsPath(relative_to(self, *args, **kwargs).as_posix())
+
+    monkeypatch.setattr(Path, "relative_to", windows_relative_to)
+    monkeypatch.setattr(indexer_module.os, "sep", "\\")
+    monkeypatch.setattr(Path, "glob", lambda self, _pattern: [nested])
+
+    indexer = Indexer.__new__(Indexer)
+    indexer.persist_directory = None
+    files = indexer._get_valid_files(tmp_path, r"src\**\*.py")
+
+    assert files == {nested.resolve()}
+
+
 @pytest.mark.parametrize("pattern", ["src/**/*.py", "**/src/**/*.py", "pkg/*.py"])
 def test_matches_paths_matches_windows_source(monkeypatch, pattern):
     """Search-side path filters must see the same "/" separators as indexing."""
