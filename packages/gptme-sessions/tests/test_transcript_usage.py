@@ -1,0 +1,557 @@
+"""Tests for per-reply token usage in read_transcript (Claude Code, Codex, Grok)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from click.testing import CliRunner
+
+from gptme_sessions.reader_cli import cli
+from gptme_sessions.transcript import (
+    TRANSCRIPT_SCHEMA_VERSION,
+    _normalize_cc,
+    _normalize_codex,
+    _normalize_grok,
+    read_transcript,
+)
+
+
+def _write_jsonl(path: Path, records: list[dict]) -> Path:
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
+    return path
+
+
+class TestClaudeCodeUsage:
+    def test_split_reply_deduplicates_usage_by_message_id(self):
+        """A CC reply split across multiple records only attaches usage once."""
+        usage_1 = {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_creation_input_tokens": 200,
+            "cache_read_input_tokens": 500,
+        }
+        usage_2 = {
+            "input_tokens": 120,
+            "output_tokens": 60,
+            "cache_creation_input_tokens": 0,
+            "cache_read_input_tokens": 700,
+        }
+        records = [
+            {
+                "type": "user",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "message": {"role": "user", "content": "Check status"},
+            },
+            # Reply 1 split across thinking (hidden when include_reasoning=False),
+            # text, and tool_use records sharing message.id and usage.
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "id": "msg_01",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Let me check"}],
+                    "usage": usage_1,
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {
+                    "id": "msg_01",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Running git status."}],
+                    "usage": usage_1,
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "message": {
+                    "id": "msg_01",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "Bash",
+                            "input": {"command": "git status"},
+                        }
+                    ],
+                    "usage": usage_1,
+                },
+            },
+            {
+                "type": "user",
+                "timestamp": "2026-12-26T10:00:04Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "clean"}],
+                },
+            },
+            # Reply 2: distinct message.id
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:05Z",
+                "message": {
+                    "id": "msg_02",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "All clean."}],
+                    "usage": usage_2,
+                },
+            },
+        ]
+
+        norm = _normalize_cc(records, include_reasoning=False)
+        with_usage = [m for m in norm if m.usage is not None]
+        assert len(with_usage) == 2
+        assert with_usage[0].usage == {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_creation_tokens": 200,
+            "cache_read_tokens": 500,
+        }
+        assert with_usage[1].usage == {
+            "input_tokens": 120,
+            "output_tokens": 60,
+            "cache_creation_tokens": 0,
+            "cache_read_tokens": 700,
+        }
+        # Summing over messages gives the session total (not multiplied by blocks)
+        assert sum(m.usage["output_tokens"] for m in with_usage) == 100
+        assert sum(m.usage["input_tokens"] for m in with_usage) == 220
+
+    def test_single_record_with_text_and_tool_use_attaches_usage_once(self):
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "id": "msg_01",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "text", "text": "Checking"},
+                        {"type": "tool_use", "id": "tu_1", "name": "Read", "input": {"path": "a"}},
+                    ],
+                    "usage": {"input_tokens": 50, "output_tokens": 25},
+                },
+            }
+        ]
+        norm = _normalize_cc(records)
+        assert len(norm) == 2
+        assert norm[0].usage == {"input_tokens": 50, "output_tokens": 25}
+        assert norm[1].usage is None
+
+
+class TestCodexUsage:
+    def test_per_reply_usage_from_token_count_events(self):
+        records = [
+            {"type": "session_meta", "payload": {"id": "sess-1", "cwd": "/repo"}},
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "payload": {"type": "message", "role": "user", "content": "Run tests"},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "payload": {"type": "message", "role": "assistant", "content": "Running pytest."},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "function_call",
+                    "name": "shell",
+                    "arguments": '{"cmd": "pytest"}',
+                    "call_id": "call_1",
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 600,
+                            "output_tokens": 80,
+                            "reasoning_output_tokens": 20,
+                        },
+                        "total_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 600,
+                            "output_tokens": 80,
+                        },
+                    },
+                },
+            },
+            # Duplicate token_count with same total_token_usage should be ignored
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 600,
+                            "output_tokens": 80,
+                            "reasoning_output_tokens": 20,
+                        },
+                        "total_token_usage": {
+                            "input_tokens": 1000,
+                            "cached_input_tokens": 600,
+                            "output_tokens": 80,
+                        },
+                    },
+                },
+            },
+            # Rate-limit-only event with info=None should be ignored
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "payload": {"type": "token_count", "info": None},
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:04Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "1 passed",
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:05Z",
+                "payload": {"type": "message", "role": "assistant", "content": "Tests passed."},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:05Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {
+                            "input_tokens": 1200,
+                            "cached_input_tokens": 900,
+                            "output_tokens": 30,
+                        },
+                        "total_token_usage": {
+                            "input_tokens": 2200,
+                            "cached_input_tokens": 1500,
+                            "output_tokens": 110,
+                        },
+                    },
+                },
+            },
+        ]
+
+        norm = _normalize_codex(records)
+        with_usage = [m for m in norm if m.usage is not None]
+        assert len(with_usage) == 2
+        assert with_usage[0].usage == {
+            "input_tokens": 1000,
+            "cache_read_tokens": 600,
+            "output_tokens": 80,
+            "reasoning_tokens": 20,
+        }
+        assert with_usage[1].usage == {
+            "input_tokens": 1200,
+            "cache_read_tokens": 900,
+            "output_tokens": 30,
+        }
+        assert sum(m.usage["output_tokens"] for m in with_usage) == 110
+
+    def test_duplicate_token_count_after_unemitted_turn_does_not_steal_next_turn(self):
+        """Updating last_total_usage even with no pending assistant avoids stale reuse."""
+        records = [
+            # Reasoning-only turn hidden when include_reasoning=False
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Thinking"}],
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 500, "output_tokens": 10},
+                        "total_token_usage": {"input_tokens": 500, "output_tokens": 10},
+                    },
+                },
+            },
+            # Next turn emits an assistant message, then a duplicate of the old token_count
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {"type": "message", "role": "assistant", "content": "Done."},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 500, "output_tokens": 10},
+                        "total_token_usage": {"input_tokens": 500, "output_tokens": 10},
+                    },
+                },
+            },
+            # Real token_count for the second turn
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 800, "output_tokens": 25},
+                        "total_token_usage": {"input_tokens": 1300, "output_tokens": 35},
+                    },
+                },
+            },
+        ]
+
+        norm = _normalize_codex(records, include_reasoning=False)
+        assert len(norm) == 1
+        assert norm[0].usage == {"input_tokens": 800, "output_tokens": 25}
+
+    def test_user_message_clears_pending_assistant_when_token_count_missing(self):
+        records = [
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "payload": {"type": "message", "role": "assistant", "content": "First reply"},
+            },
+            # No token_count before the next user message
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "payload": {"type": "message", "role": "user", "content": "Follow up"},
+            },
+            # Orphan token_count after user message must not attach to First reply
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 200, "output_tokens": 15},
+                        "total_token_usage": {"input_tokens": 200, "output_tokens": 15},
+                    },
+                },
+            },
+        ]
+
+        norm = _normalize_codex(records)
+        assert norm[0].content == "First reply"
+        assert norm[0].usage is None
+
+    def test_prefers_non_reasoning_message_over_reasoning_in_same_turn(self):
+        records = [
+            # Turn 1: reasoning + assistant text -> usage goes to text
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Plan"}],
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "payload": {"type": "message", "role": "assistant", "content": "Answer"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 100, "output_tokens": 20},
+                        "total_token_usage": {"input_tokens": 100, "output_tokens": 20},
+                    },
+                },
+            },
+            # Turn 2: reasoning + tool_call -> usage goes to tool_call
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "Run tool"}],
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:04Z",
+                "payload": {
+                    "type": "function_call",
+                    "name": "shell",
+                    "arguments": '{"cmd": "ls"}',
+                    "call_id": "call_2",
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:05Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 150, "output_tokens": 30},
+                        "total_token_usage": {"input_tokens": 250, "output_tokens": 50},
+                    },
+                },
+            },
+        ]
+
+        norm = _normalize_codex(records, include_reasoning=True)
+        assert len(norm) == 4
+        assert norm[0].is_reasoning and norm[0].usage is None
+        assert norm[1].content == "Answer"
+        assert norm[1].usage == {"input_tokens": 100, "output_tokens": 20}
+        assert norm[2].is_reasoning and norm[2].usage is None
+        assert norm[3].tool_name == "shell"
+        assert norm[3].usage == {"input_tokens": 150, "output_tokens": 30}
+
+
+class TestGrokUsage:
+    def test_per_reply_usage_ignores_cumulative_end_record(self):
+        records = [
+            {"type": "available_commands", "commands": ["read"]},
+            {"type": "thought", "content": "Inspecting"},
+            {
+                "type": "tool_call",
+                "toolName": "read",
+                "toolCallId": "tc1",
+                "rawInput": {"path": "a.py"},
+            },
+            {
+                "type": "usage",
+                "usage": {
+                    "input_tokens": 300,
+                    "output_tokens": 40,
+                    "cache_read_input_tokens": 100,
+                    "cache_creation_input_tokens": 50,
+                },
+            },
+            {
+                "type": "tool_call_update",
+                "toolCallId": "tc1",
+                "status": "completed",
+                "rawOutput": {"exit_code": 0, "output_for_prompt": "ok"},
+            },
+            {"type": "text", "content": "All done."},
+            {
+                "type": "usage",
+                "usage": {
+                    "input_tokens": 400,
+                    "output_tokens": 20,
+                    "cache_read_input_tokens": 250,
+                },
+            },
+            {
+                "type": "end",
+                "usage": {
+                    "input_tokens": 700,
+                    "output_tokens": 60,
+                    "cache_read_input_tokens": 350,
+                    "cache_creation_input_tokens": 50,
+                },
+            },
+        ]
+
+        norm = _normalize_grok(records)
+        with_usage = [m for m in norm if m.usage is not None]
+        assert len(with_usage) == 2
+        assert not with_usage[0].is_reasoning
+        assert with_usage[0].tool_name == "read"
+        assert with_usage[0].usage == {
+            "input_tokens": 300,
+            "output_tokens": 40,
+            "cache_read_tokens": 100,
+            "cache_creation_tokens": 50,
+        }
+        assert with_usage[1].content == "All done."
+        assert with_usage[1].usage == {
+            "input_tokens": 400,
+            "output_tokens": 20,
+            "cache_read_tokens": 250,
+        }
+        assert sum(m.usage["input_tokens"] for m in with_usage) == 700
+        assert sum(m.usage["output_tokens"] for m in with_usage) == 60
+
+    def test_prefers_text_over_thought_and_falls_back_to_thought(self):
+        records = [
+            # Turn 1: thought + text -> usage goes to text
+            {"type": "thought", "content": "Thinking"},
+            {"type": "text", "content": "Reply"},
+            {"type": "usage", "usage": {"input_tokens": 100, "output_tokens": 20}},
+            # Turn 2: thought only -> usage falls back to thought
+            {"type": "thought", "content": "Only thought"},
+            {"type": "usage", "usage": {"input_tokens": 50, "output_tokens": 10}},
+        ]
+
+        norm = _normalize_grok(records)
+        assert len(norm) == 3
+        assert norm[0].is_reasoning and norm[0].usage is None
+        assert norm[1].content == "Reply"
+        assert norm[1].usage == {"input_tokens": 100, "output_tokens": 20}
+        assert norm[2].is_reasoning
+        assert norm[2].usage == {"input_tokens": 50, "output_tokens": 10}
+
+
+class TestTranscriptCliUsage:
+    def test_transcript_json_exposes_usage_with_schema_v1(self, tmp_path: Path):
+        cc_file = _write_jsonl(
+            tmp_path / "cc.jsonl",
+            [
+                {
+                    "type": "user",
+                    "timestamp": "2026-12-26T10:00:00Z",
+                    "message": {"role": "user", "content": "Hi"},
+                },
+                {
+                    "type": "assistant",
+                    "timestamp": "2026-12-26T10:00:01Z",
+                    "message": {
+                        "id": "msg_1",
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "Hello"}],
+                        "usage": {
+                            "input_tokens": 10,
+                            "output_tokens": 5,
+                            "cache_read_input_tokens": 20,
+                        },
+                    },
+                },
+            ],
+        )
+
+        transcript = read_transcript(cc_file)
+        assert transcript.schema_version == TRANSCRIPT_SCHEMA_VERSION == 1
+        assert transcript.messages[1].usage == {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 20,
+        }
+
+        runner = CliRunner()
+        result = runner.invoke(cli, ["transcript", str(cc_file), "--json"])
+        assert result.exit_code == 0, result.output
+        payload = json.loads(result.output)
+        assert payload["schema_version"] == 1
+        assert payload["messages"][1]["usage"] == {
+            "input_tokens": 10,
+            "output_tokens": 5,
+            "cache_read_tokens": 20,
+        }
