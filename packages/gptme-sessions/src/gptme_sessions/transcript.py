@@ -890,6 +890,10 @@ def _normalize_codex(
                         last_total_usage = total
                     usage = _normalize_usage(info.get("last_token_usage"), _CODEX_USAGE_FIELDS)
                     if usage is not None and pending_assistant_idx is not None:
+                        # Codex counts cached input inside input_tokens; gptme keeps them apart.
+                        if "input_tokens" in usage:
+                            cached = usage.get("cache_read_tokens", 0)
+                            usage["input_tokens"] = max(0, usage["input_tokens"] - cached)
                         normalized[pending_assistant_idx].usage = usage
                         pending_assistant_idx = None
                         reply_ended = False

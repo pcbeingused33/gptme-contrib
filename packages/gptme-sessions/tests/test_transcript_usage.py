@@ -382,13 +382,13 @@ class TestCodexUsage:
         with_usage = [m for m in norm if m.usage is not None]
         assert len(with_usage) == 2
         assert with_usage[0].usage == {
-            "input_tokens": 1000,
+            "input_tokens": 400,  # 1000 minus the cached part, as in gptme's own usage
             "cache_read_tokens": 600,
             "output_tokens": 80,
             "reasoning_tokens": 20,
         }
         assert with_usage[1].usage == {
-            "input_tokens": 1200,
+            "input_tokens": 300,
             "cache_read_tokens": 900,
             "output_tokens": 30,
         }
