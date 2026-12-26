@@ -297,3 +297,45 @@ def test_gptme_dir_without_conversation_jsonl_no_warning_or_still_writing(
     out2 = capsys.readouterr()
     assert "written in the last 10 minutes" not in out2.out
     assert "trajectory not found" not in out2.err
+
+
+def test_resumed_session_keeps_the_labels_its_caller_recorded(tmp_path: Path, monkeypatch):
+    """post_session() stores the caller's model and effort; a refresh keeps them."""
+    traj = tmp_path / "session.jsonl"
+    traj.write_text("{}\n")
+    settled = time.time() - 3600
+    os.utime(traj, (settled, settled))
+    for harness in ("gptme", "codex", "copilot"):
+        monkeypatch.setattr(
+            f"gptme_sessions.discovery.discover_{harness}_sessions", lambda *a, **kw: []
+        )
+    monkeypatch.setattr("gptme_sessions.discovery.discover_cc_sessions", lambda *a, **kw: [traj])
+    usage = {
+        "model": "claude-sonnet-4-6-20260101",
+        "provider": "anthropic",
+        "reasoning_effort": "low",
+        "stop_reason": "end_turn",
+        "input_tokens": 2500,
+    }
+    monkeypatch.setattr(
+        "gptme_sessions.cli.extract_from_path",
+        lambda _path: {"productive": True, "session_duration_s": 900, "usage": usage},
+    )
+    SessionStore(sessions_dir=tmp_path / "sessions").append(
+        SessionRecord(
+            harness="claude-code",
+            trajectory_path=str(traj),
+            trajectory_revision="0:0",
+            outcome="productive",
+            model="sonnet",
+            reasoning_effort="high",
+            stop_reason="tool_use",
+            input_tokens=500,
+        )
+    )
+
+    updated = _sync(tmp_path, monkeypatch)
+    assert (updated.model, updated.reasoning_effort) == ("sonnet", "high")
+    # What the caller left out, and what only the file knows, still comes from the file.
+    assert (updated.provider, updated.stop_reason) == ("anthropic", "end_turn")
+    assert updated.input_tokens == 2500

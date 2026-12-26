@@ -283,6 +283,10 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
         return changed
 
     latest_fields = {"model", "provider", "stop_reason", "reasoning_effort"}
+    # post_session() stores these as its caller gave them, without annotating them.
+    caller_labels = (
+        set() if record.harness in {"pi", "agy"} else {"model", "provider", "reasoning_effort"}
+    )
     for usage_key, record_key in _USAGE_FIELD_MAP.items():
         if record_key in record.annotated_fields:
             continue
@@ -291,6 +295,8 @@ def _refresh_resumable_extract_result(record: SessionRecord, result: dict) -> bo
             continue
         current = getattr(record, record_key)
         if record_key in latest_fields:
+            if record_key in caller_labels and current:
+                continue
             if current != value:
                 setattr(record, record_key, value)
                 changed = True
