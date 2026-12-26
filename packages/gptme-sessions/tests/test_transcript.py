@@ -318,6 +318,83 @@ class TestNormalizeGptme:
         results = [m for m in norm if m.role == "tool_result"]
         assert len(results) == 1
 
+    @pytest.mark.parametrize(
+        ("block", "tool", "body"),
+        [
+            ("```complete\n```", "complete", ""),
+            ("```gh\npr view 1\n```", "gh", "pr view 1"),
+            ("```vent\nstuck\n```", "vent", "stuck"),
+        ],
+    )
+    def test_markdown_other_tools(self, block: str, tool: str, body: str):
+        """Tools beyond shell and file edits count too, with or without a body."""
+        records = [
+            {
+                "role": "assistant",
+                "content": f"Before.\n{block}\nAfter.",
+                "timestamp": "2026-03-01T10:00:00+00:00",
+            },
+        ]
+        norm = _normalize_gptme(records)
+        assert [(m.tool_name, m.tool_input) for m in norm if m.tool_name] == [
+            (tool, {"content": body})
+        ]
+        assert [m.content for m in norm if not m.tool_name] == ["Before.", "After."]
+
+    def test_session_end_record_after_complete_is_not_a_tool_result(self):
+        records = [
+            {"role": "assistant", "content": "```complete\n```"},
+            {"role": "system", "content": "Task complete. Autonomous session finished."},
+            {"role": "system", "content": "<!-- gptme:session-end {} -->", "ui_only": True},
+        ]
+        assert [m.role for m in _normalize_gptme(records)] == [
+            "assistant",
+            "tool_result",
+            "system",
+        ]
+
+    def test_read_file_holding_the_session_end_comment_stays_a_result(self):
+        records = [
+            {"role": "assistant", "content": '@read(c1): {"path": "end.txt"}'},
+            {"role": "system", "content": "<!-- gptme:session-end {} -->", "call_id": "c1"},
+        ]
+        assert [m.role for m in _normalize_gptme(records)][-1] == "tool_result"
+
+    def test_empty_fence_does_not_swallow_the_next_call(self):
+        """An empty block ends at its own closing fence."""
+        records = [
+            {
+                "role": "assistant",
+                "content": "```txt\n```\n```shell\nls\n```",
+                "timestamp": "2026-03-01T10:00:00+00:00",
+            },
+        ]
+        norm = _normalize_gptme(records)
+        assert [m.tool_name for m in norm if m.tool_name] == ["shell"]
+
+    def test_file_that_starts_with_a_bare_fence_keeps_its_content(self):
+        records = [
+            {"role": "assistant", "content": "```save README.md\n```\nfoo\n```\n```"},
+        ]
+        (call,) = [m for m in _normalize_gptme(records) if m.tool_name]
+        assert call.tool_input == {"path": "README.md", "content": "```\nfoo\n```"}
+
+    def test_saving_an_empty_file_does_not_swallow_the_next_call(self):
+        content = "```save pkg/__init__.py\n```\nDone\n```shell\nls\n```"
+        records = [{"role": "assistant", "content": content}]
+        calls = [(m.tool_name, m.tool_input) for m in _normalize_gptme(records) if m.tool_name]
+        assert calls == [
+            ("save", {"path": "pkg/__init__.py", "content": ""}),
+            ("shell", {"content": "ls"}),
+        ]
+
+    @pytest.mark.parametrize("tag", ["bash", "Bash", "BASH"])
+    def test_exec_fence_tag_case_does_not_change_where_the_block_ends(self, tag):
+        content = f"```{tag}\nls\n```\nLooks fine\n```\nDone."
+        records = [{"role": "assistant", "content": content}]
+        calls = [(m.tool_name, m.tool_input) for m in _normalize_gptme(records) if m.tool_name]
+        assert calls == [("shell", {"content": "ls"})]
+
     def test_markdown_bash_alias(self):
         """```bash maps to tool_name='shell'."""
         records = [
@@ -346,19 +423,20 @@ class TestNormalizeGptme:
         assert len(tool_msgs) == 1
         assert tool_msgs[0].tool_name == "ipython"
 
-    def test_markdown_save_with_path(self):
-        """```save path/to/file.py extracts path into tool_input."""
+    @pytest.mark.parametrize("tool", ["save", "morph", "hashline_edit"])
+    def test_markdown_edit_with_path(self, tool: str):
+        """```save path/to/file.py, and the other edit tools, extract path into tool_input."""
         records = [
             {
                 "role": "assistant",
-                "content": "```save hello.py\nprint('hello')\n```",
+                "content": f"```{tool} hello.py\nprint('hello')\n```",
                 "timestamp": "2026-03-01T10:00:00+00:00",
             },
         ]
         norm = _normalize_gptme(records)
         tool_msgs = [m for m in norm if m.tool_name]
         assert len(tool_msgs) == 1
-        assert tool_msgs[0].tool_name == "save"
+        assert tool_msgs[0].tool_name == tool
         assert tool_msgs[0].tool_input == {"path": "hello.py", "content": "print('hello')"}
 
     def test_xml_format(self):

@@ -30,6 +30,7 @@ TRANSCRIPT_LAYER = {
     "cc_usage",
     "discovery",
     "github_refs",
+    "gptme_fences",
     "letta",
     "pi",
     "search",
