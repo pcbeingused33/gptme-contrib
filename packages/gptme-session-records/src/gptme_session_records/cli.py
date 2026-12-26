@@ -51,6 +51,7 @@ from .post_session import (
 )
 from .replay import (
     ToolResultsMode,
+    match_session_id,
     render_replay,
     resolve_replay_target,
     resolve_session_record_prefix,
@@ -1766,27 +1767,38 @@ def annotate(
             raise click.ClickException("No session records found in store.")
 
         # Resolve by prefix — short IDs like "a1b2" are common; IDs are lowercase hex
-        matches = [r for r in records if r.session_id.startswith(session_id)]
+        matches = match_session_id(records, session_id)
+        if not any(r.session_id == session_id for r in matches) and any(
+            r.session_id == session_id for r in store.load_all(include_archives=True)
+        ):
+            raise click.ClickException(
+                f"Session {session_id!r} is in a rotated archive and cannot be annotated."
+            )
         if not matches:
             raise click.ClickException(
                 f"No session found with ID prefix {session_id!r}. "
                 "Run 'gptme-sessions query' to list available session IDs."
             )
-        if len(matches) > 1:
-            ids = ", ".join(r.session_id for r in matches)
+        unique_ids = list(dict.fromkeys(r.session_id for r in matches))
+        if len(unique_ids) > 1:
             raise click.ClickException(
-                f"Ambiguous prefix {session_id!r} matches {len(matches)} sessions: {ids}"
+                f"Ambiguous prefix {session_id!r} matches {len(unique_ids)} sessions: "
+                + ", ".join(unique_ids)
             )
 
-        record = matches[0]
+        # A session can have several rows in the active store. All get the correction,
+        # or `query` and `stats` would still count the old value. Rotated archives
+        # are not rewritten by `annotate`. What merges, merges per row.
+        record = matches[-1]
 
-        def set_annotated(field: str, value: object) -> None:
+        def set_annotated(field: str, value: object, rows: list[SessionRecord] = matches) -> None:
             """Apply an explicit override and retain its operator provenance."""
             if field not in ANNOTATABLE_FIELDS:
                 raise ValueError(f"unsupported annotation field: {field}")
-            setattr(record, field, value)
-            if field not in record.annotated_fields:
-                record.annotated_fields.append(field)
+            for row in rows:
+                setattr(row, field, value)
+                if field not in row.annotated_fields:
+                    row.annotated_fields.append(field)
 
         # Apply only the fields that were explicitly provided
         if model is not None:
@@ -1830,19 +1842,17 @@ def annotate(
                 )
             # Merge into the extracted summary so a partial correction does
             # not silently drop the other extracted counters.
-            merged_summary: dict[str, Any] = dict(record.subagent_summary or {})
-            merged_summary.update(parsed_summary)
-            set_annotated("subagent_summary", merged_summary)
+            for row in matches:
+                merged_summary = {**(row.subagent_summary or {}), **parsed_summary}
+                set_annotated("subagent_summary", merged_summary, [row])
         if parsed_extra_costs:
-            merged_extra: dict[str, float] = dict(record.extra_costs or {})
-            merged_extra.update(parsed_extra_costs)
-            set_annotated("extra_costs", merged_extra)
+            for row in matches:
+                merged_extra = {**(row.extra_costs or {}), **parsed_extra_costs}
+                set_annotated("extra_costs", merged_extra, [row])
         if add_deliverable:
-            existing = list(record.deliverables or [])
-            for d in add_deliverable:
-                if d not in existing:
-                    existing.append(d)
-            record.deliverables = existing
+            for row in matches:
+                existing = list(row.deliverables or [])
+                row.deliverables = list(dict.fromkeys([*existing, *add_deliverable]))
 
         store.rewrite(records)
 
@@ -2963,7 +2973,7 @@ def _load_commit_trailers(path: Path | None) -> dict[str, list[str]] | None:
     if path is None:
         return None
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as e:
         raise click.BadParameter(
             f"cannot read JSON from {path}: {e}", param_hint="--commit-trailers"
@@ -3926,7 +3936,13 @@ def stamp_attempt_kind(ctx: click.Context, session_id: str, attempt_kind: str) -
     # store may hold duplicate rows for the same session_id (e.g. if
     # post_session() ran twice), and stamp_attempt_kind is designed to stamp
     # all of them; resolve_session_record_prefix would falsely raise on those.
-    matches = [r for r in records if r.session_id.startswith(session_id)]
+    matches = match_session_id(records, session_id)
+    if not any(r.session_id == session_id for r in matches) and any(
+        r.session_id == session_id for r in store.load_all(include_archives=True)
+    ):
+        raise click.ClickException(
+            f"Session {session_id!r} is in a rotated archive and cannot be stamped."
+        )
     unique_ids = list(dict.fromkeys(r.session_id for r in matches))
     if not unique_ids:
         raise click.ClickException(
