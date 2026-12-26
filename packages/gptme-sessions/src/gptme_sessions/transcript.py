@@ -937,7 +937,10 @@ def _normalize_codex(
                     if reply_ended:
                         pending_assistant_idx = None
                         reply_ended = False
-                    if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
+                    if (
+                        pending_assistant_idx is None
+                        or normalized[pending_assistant_idx].is_reasoning
+                    ):
                         pending_assistant_idx = len(normalized) - 1
 
             elif payload_type in ("function_call", "custom_tool_call"):
