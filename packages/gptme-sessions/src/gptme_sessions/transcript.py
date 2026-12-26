@@ -743,6 +743,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     """
     normalized: list[NormalizedMessage] = []
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
+    pending_usage_by_msg_id: dict[str, dict[str, int]] = {}
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -816,11 +817,21 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     usage_target_by_msg_id[msg_id] = non_reasoning
                 elif usage is not None:
                     prev_target.usage = usage
-            elif usage is not None and emitted:
-                target = non_reasoning if non_reasoning is not None else emitted[0]
-                target.usage = usage
-                if msg_id is not None:
-                    usage_target_by_msg_id[msg_id] = target
+            else:
+                effective_usage = (
+                    usage
+                    if usage is not None
+                    else (pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None)
+                )
+                if effective_usage is not None:
+                    if emitted:
+                        target = non_reasoning if non_reasoning is not None else emitted[0]
+                        target.usage = effective_usage
+                        if msg_id is not None:
+                            usage_target_by_msg_id[msg_id] = target
+                            pending_usage_by_msg_id.pop(msg_id, None)
+                    elif msg_id is not None:
+                        pending_usage_by_msg_id[msg_id] = effective_usage
             normalized.extend(emitted)
 
         elif rec_type == "user":
@@ -1486,7 +1497,8 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                     and raw.get("type") != "BackgroundTaskStarted"
                 )
                 is_final = status == "completed" and call_id not in background_calls
-                reply_ended = True
+                if is_final or not (call_id and call_id in results):
+                    reply_ended = True
                 put_result(
                     call_id,
                     text,

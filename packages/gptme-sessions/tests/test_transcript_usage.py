@@ -327,6 +327,39 @@ class TestClaudeCodeUsage:
             assert non_reasoning_tokens == 55
             assert all(m.usage is None for m in norm if m.is_reasoning)
 
+    def test_usage_only_on_hidden_thinking_preserved_for_following_text(self):
+        """Usage on a hidden thinking record must survive to a later text record with the same message.id."""
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "id": "msg_hidden",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Secret thought"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 25},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {
+                    "id": "msg_hidden",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Visible reply"}],
+                },
+            },
+        ]
+
+        for include_reasoning in (False, True):
+            norm = _normalize_cc(records, include_reasoning=include_reasoning)
+            with_usage = [m for m in norm if m.usage is not None]
+            assert len(with_usage) == 1
+            assert not with_usage[0].is_reasoning
+            assert with_usage[0].content == "Visible reply"
+            assert with_usage[0].usage == {"input_tokens": 100, "output_tokens": 25}
+            assert all(m.usage is None for m in norm if m.is_reasoning)
+
 
 class TestCodexUsage:
     def test_per_reply_usage_from_token_count_events(self):
@@ -764,6 +797,39 @@ class TestGrokUsage:
         done_msg = next(m for m in norm if m.content == "Done")
         assert tool_call.usage is None
         assert done_msg.usage == {"input_tokens": 200, "output_tokens": 15}
+
+    def test_late_background_progress_update_does_not_shift_usage_to_thought(self):
+        """A late in_progress update for an earlier background call must not reset the current reply target."""
+        records = [
+            {
+                "type": "tool_call",
+                "toolName": "bash",
+                "toolCallId": "bg1",
+                "rawInput": {"command": "sleep 10"},
+            },
+            {
+                "type": "tool_call_update",
+                "toolCallId": "bg1",
+                "status": "in_progress",
+                "rawOutput": {"type": "BackgroundTaskStarted", "task_id": "t1"},
+                "content": [{"content": {"text": "started"}}],
+            },
+            {"type": "text", "content": "Visible reply"},
+            {
+                "type": "tool_call_update",
+                "toolCallId": "bg1",
+                "status": "in_progress",
+                "content": [{"content": {"text": "started\nmore output"}}],
+            },
+            {"type": "thought", "content": "Follow-up thought"},
+            {"type": "usage", "usage": {"input_tokens": 300, "output_tokens": 45}},
+        ]
+
+        norm = _normalize_grok(records)
+        visible = next(m for m in norm if m.content == "Visible reply")
+        thought = next(m for m in norm if m.is_reasoning)
+        assert visible.usage == {"input_tokens": 300, "output_tokens": 45}
+        assert thought.usage is None
 
 
 class TestTranscriptCliUsage:
