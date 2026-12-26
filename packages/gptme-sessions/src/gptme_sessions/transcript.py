@@ -681,7 +681,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     - user: message.content is a prompt string, or a list of text/tool_result blocks
     """
     normalized: list[NormalizedMessage] = []
-    emitted_usage_key: tuple[str, int, int, int, int] | None = None
+    seen_usage_keys: set[tuple[str, int, int, int, int]] = set()
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -692,7 +692,6 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
         if rec_type == "assistant":
             msg_obj = record.get("message")
             if not isinstance(msg_obj, dict):
-                emitted_usage_key = None
                 continue
             content_list = msg_obj.get("content", [])
             if isinstance(content_list, str):
@@ -705,7 +704,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 CCUsage.parse(raw_usage).key(msg_obj.get("id")) if usage is not None else None
             )
             pending_usage = (
-                None if (dedup_key is not None and dedup_key == emitted_usage_key) else usage
+                None if (dedup_key is not None and dedup_key in seen_usage_keys) else usage
             )
 
             emitted: list[NormalizedMessage] = []
@@ -753,11 +752,11 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             if pending_usage is not None and emitted:
                 target = next((m for m in emitted if not m.is_reasoning), emitted[0])
                 target.usage = pending_usage
-                emitted_usage_key = dedup_key
+                if dedup_key is not None:
+                    seen_usage_keys.add(dedup_key)
             normalized.extend(emitted)
 
         elif rec_type == "user":
-            emitted_usage_key = None
             content_list = record.get("message", {}).get("content", [])
             origin = _cc_origin(record)
             injected = origin != "human"
@@ -811,7 +810,6 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                         )
 
         elif rec_type == "result":
-            emitted_usage_key = None
             # Final result record — emit as system message if it has content
             result = record.get("result", "")
             if result and isinstance(result, str):

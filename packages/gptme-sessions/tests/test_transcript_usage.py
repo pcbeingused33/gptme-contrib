@@ -143,6 +143,97 @@ class TestClaudeCodeUsage:
         assert norm[0].usage == {"input_tokens": 50, "output_tokens": 25}
         assert norm[1].usage is None
 
+    def test_interleaved_tool_result_does_not_duplicate_usage(self):
+        """A user tool_result between records of the same message.id must not re-attach usage."""
+        usage = {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_creation_input_tokens": 200,
+            "cache_read_input_tokens": 500,
+        }
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "id": "msg_A",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "Bash",
+                            "input": {"command": "echo 1"},
+                        }
+                    ],
+                    "usage": usage,
+                },
+            },
+            {
+                "type": "user",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {
+                    "role": "user",
+                    "content": [{"type": "tool_result", "tool_use_id": "tu_1", "content": "1"}],
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "message": {
+                    "id": "msg_A",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_2",
+                            "name": "Bash",
+                            "input": {"command": "echo 2"},
+                        }
+                    ],
+                    "usage": usage,
+                },
+            },
+        ]
+
+        norm = _normalize_cc(records)
+        with_usage = [m for m in norm if m.usage is not None]
+        assert len(with_usage) == 1
+        assert with_usage[0].tool_call_id == "tu_1"
+        assert with_usage[0].usage == {
+            "input_tokens": 100,
+            "output_tokens": 40,
+            "cache_creation_tokens": 200,
+            "cache_read_tokens": 500,
+        }
+
+    def test_missing_message_id_attaches_usage_to_each_reply(self):
+        """Without message.id, identical usage dicts on separate replies are not deduplicated."""
+        usage = {"input_tokens": 50, "output_tokens": 25}
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "First"}],
+                    "usage": usage,
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Second"}],
+                    "usage": usage,
+                },
+            },
+        ]
+        norm = _normalize_cc(records)
+        with_usage = [m for m in norm if m.usage is not None]
+        assert len(with_usage) == 2
+
 
 class TestCodexUsage:
     def test_per_reply_usage_from_token_count_events(self):
