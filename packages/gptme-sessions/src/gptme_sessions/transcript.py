@@ -743,9 +743,9 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     """
     normalized: list[NormalizedMessage] = []
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
-    pending_usage_by_msg_id: dict[str, tuple[int, dict[str, int], str | None, str | None, bool]] = (
-        {}
-    )
+    pending_usage_by_msg_id: dict[
+        str, tuple[int, dict[str, int], str | None, str | None, bool]
+    ] = {}
 
     for record in msgs:
         rec_type = record.get("type", "")
