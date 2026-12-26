@@ -271,6 +271,62 @@ class TestClaudeCodeUsage:
         assert with_usage[0].content == "Part 1"
         assert with_usage[0].usage == {"input_tokens": 100, "output_tokens": 40}
 
+    def test_split_thinking_then_text_moves_usage_to_non_reasoning_in_both_modes(self):
+        """With include_reasoning=True, usage moves from the thinking message to the first non-reasoning message."""
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "id": "msg_split",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Let me think"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 10},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {
+                    "id": "msg_split",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Here is the answer."}],
+                    "usage": {"input_tokens": 100, "output_tokens": 40},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "message": {
+                    "id": "msg_split",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "Bash",
+                            "input": {"command": "echo hi"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 100, "output_tokens": 55},
+                },
+            },
+        ]
+
+        expected_usage = {"input_tokens": 100, "output_tokens": 55}
+        for include_reasoning in (False, True):
+            norm = _normalize_cc(records, include_reasoning=include_reasoning)
+            with_usage = [m for m in norm if m.usage is not None]
+            assert len(with_usage) == 1
+            assert not with_usage[0].is_reasoning
+            assert with_usage[0].content == "Here is the answer."
+            assert with_usage[0].usage == expected_usage
+            non_reasoning_tokens = sum(
+                m.usage["output_tokens"] for m in norm if not m.is_reasoning and m.usage is not None
+            )
+            assert non_reasoning_tokens == 55
+            assert all(m.usage is None for m in norm if m.is_reasoning)
+
 
 class TestCodexUsage:
     def test_per_reply_usage_from_token_count_events(self):

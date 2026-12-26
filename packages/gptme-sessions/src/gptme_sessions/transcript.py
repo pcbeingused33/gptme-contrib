@@ -745,14 +745,21 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     NormalizedMessage(role="assistant", content=text, timestamp=ts, cwd=cwd)
                 )
             emitted.extend(tool_messages)
-            if usage is not None:
-                if msg_id is not None and msg_id in usage_target_by_msg_id:
-                    usage_target_by_msg_id[msg_id].usage = usage
-                elif emitted:
-                    target = next((m for m in emitted if not m.is_reasoning), emitted[0])
-                    target.usage = usage
-                    if msg_id is not None:
-                        usage_target_by_msg_id[msg_id] = target
+            non_reasoning = next((m for m in emitted if not m.is_reasoning), None)
+            if msg_id is not None and msg_id in usage_target_by_msg_id:
+                prev_target = usage_target_by_msg_id[msg_id]
+                latest_usage = usage if usage is not None else prev_target.usage
+                if prev_target.is_reasoning and non_reasoning is not None:
+                    prev_target.usage = None
+                    non_reasoning.usage = latest_usage
+                    usage_target_by_msg_id[msg_id] = non_reasoning
+                elif usage is not None:
+                    prev_target.usage = usage
+            elif usage is not None and emitted:
+                target = non_reasoning if non_reasoning is not None else emitted[0]
+                target.usage = usage
+                if msg_id is not None:
+                    usage_target_by_msg_id[msg_id] = target
             normalized.extend(emitted)
 
         elif rec_type == "user":
