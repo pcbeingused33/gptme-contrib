@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .agy import agy_model, agy_session_id
-from .cc_usage import CCUsage, token_counter
+from .cc_usage import token_counter
 from .discovery import (
     extract_project,
     extract_session_name,
@@ -681,7 +681,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     - user: message.content is a prompt string, or a list of text/tool_result blocks
     """
     normalized: list[NormalizedMessage] = []
-    seen_usage_keys: set[tuple[str, int, int, int, int]] = set()
+    usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -700,12 +700,8 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 continue
             raw_usage = msg_obj.get("usage")
             usage = _normalize_usage(raw_usage, _CC_USAGE_FIELDS)
-            dedup_key = (
-                CCUsage.parse(raw_usage).key(msg_obj.get("id")) if usage is not None else None
-            )
-            pending_usage = (
-                None if (dedup_key is not None and dedup_key in seen_usage_keys) else usage
-            )
+            raw_msg_id = msg_obj.get("id")
+            msg_id = raw_msg_id if isinstance(raw_msg_id, str) and raw_msg_id else None
 
             emitted: list[NormalizedMessage] = []
             if include_reasoning:
@@ -749,11 +745,14 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                     NormalizedMessage(role="assistant", content=text, timestamp=ts, cwd=cwd)
                 )
             emitted.extend(tool_messages)
-            if pending_usage is not None and emitted:
-                target = next((m for m in emitted if not m.is_reasoning), emitted[0])
-                target.usage = pending_usage
-                if dedup_key is not None:
-                    seen_usage_keys.add(dedup_key)
+            if usage is not None:
+                if msg_id is not None and msg_id in usage_target_by_msg_id:
+                    usage_target_by_msg_id[msg_id].usage = usage
+                elif emitted:
+                    target = next((m for m in emitted if not m.is_reasoning), emitted[0])
+                    target.usage = usage
+                    if msg_id is not None:
+                        usage_target_by_msg_id[msg_id] = target
             normalized.extend(emitted)
 
         elif rec_type == "user":
@@ -865,6 +864,7 @@ def _normalize_codex(
     normalized: list[NormalizedMessage] = []
     current_cwd: str | None = None
     pending_assistant_idx: int | None = None
+    reply_ended = False
     last_total_usage: dict | None = None
 
     for record in msgs:
@@ -892,6 +892,7 @@ def _normalize_codex(
                     if usage is not None and pending_assistant_idx is not None:
                         normalized[pending_assistant_idx].usage = usage
                         pending_assistant_idx = None
+                        reply_ended = False
             continue
 
         if rec_type == "response_item":
@@ -906,6 +907,9 @@ def _normalize_codex(
                             role="assistant", content=summary, timestamp=ts, is_reasoning=True
                         )
                     )
+                    if reply_ended:
+                        pending_assistant_idx = None
+                        reply_ended = False
                     if pending_assistant_idx is None:
                         pending_assistant_idx = len(normalized) - 1
             elif payload_type == "message":
@@ -928,10 +932,13 @@ def _normalize_codex(
                 normalized.append(NormalizedMessage(role=role, content=content, timestamp=ts))
                 if role == "user":
                     pending_assistant_idx = None
-                elif role == "assistant" and (
-                    pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning
-                ):
-                    pending_assistant_idx = len(normalized) - 1
+                    reply_ended = False
+                elif role == "assistant":
+                    if reply_ended:
+                        pending_assistant_idx = None
+                        reply_ended = False
+                    if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
+                        pending_assistant_idx = len(normalized) - 1
 
             elif payload_type in ("function_call", "custom_tool_call"):
                 tool_name = payload.get("name", "")
@@ -962,6 +969,9 @@ def _normalize_codex(
                         cwd=call_cwd,
                     )
                 )
+                if reply_ended:
+                    pending_assistant_idx = None
+                    reply_ended = False
                 if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
                     pending_assistant_idx = len(normalized) - 1
 
@@ -977,6 +987,7 @@ def _normalize_codex(
                         tool_call_id=payload.get("call_id") or None,
                     )
                 )
+                reply_ended = True
 
     return normalized
 
@@ -1260,6 +1271,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
     placeholder_results: set[str] = set()
     delta_type: str | None = None
     pending_assistant_idx: int | None = None
+    reply_ended = False
 
     def put_result(
         call_id: str,
@@ -1323,6 +1335,9 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                             is_reasoning=rec_type == "thought",
                         )
                     )
+                    if reply_ended:
+                        pending_assistant_idx = None
+                        reply_ended = False
                     if pending_assistant_idx is None or (
                         rec_type == "text" and normalized[pending_assistant_idx].is_reasoning
                     ):
@@ -1336,6 +1351,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
             if usage is not None and pending_assistant_idx is not None:
                 normalized[pending_assistant_idx].usage = usage
                 pending_assistant_idx = None
+                reply_ended = False
             continue
 
         if rec_type == "error":
@@ -1363,6 +1379,9 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                         tool_call_id=record.get("toolCallId") or None,
                     )
                 )
+                if reply_ended:
+                    pending_assistant_idx = None
+                    reply_ended = False
                 if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
                     pending_assistant_idx = len(normalized) - 1
         elif rec_type == "tool_call_update":
@@ -1406,6 +1425,7 @@ def _normalize_grok(msgs: list[dict]) -> list[NormalizedMessage]:
                     and raw.get("type") != "BackgroundTaskStarted"
                 )
                 is_final = status == "completed" and call_id not in background_calls
+                reply_ended = True
                 put_result(
                     call_id,
                     text,

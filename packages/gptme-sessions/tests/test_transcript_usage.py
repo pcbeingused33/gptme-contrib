@@ -234,6 +234,43 @@ class TestClaudeCodeUsage:
         with_usage = [m for m in norm if m.usage is not None]
         assert len(with_usage) == 2
 
+    def test_updated_usage_counters_for_same_message_id_replaces_target(self):
+        """Updated usage snapshots for the same message.id replace counters instead of duplicating."""
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "message": {
+                    "id": "msg_upd",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Part 1"}],
+                    "usage": {"input_tokens": 100, "output_tokens": 1},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {
+                    "id": "msg_upd",
+                    "role": "assistant",
+                    "content": [
+                        {
+                            "type": "tool_use",
+                            "id": "tu_1",
+                            "name": "Bash",
+                            "input": {"command": "echo ok"},
+                        }
+                    ],
+                    "usage": {"input_tokens": 100, "output_tokens": 40},
+                },
+            },
+        ]
+        norm = _normalize_cc(records)
+        with_usage = [m for m in norm if m.usage is not None]
+        assert len(with_usage) == 1
+        assert with_usage[0].content == "Part 1"
+        assert with_usage[0].usage == {"input_tokens": 100, "output_tokens": 40}
+
 
 class TestCodexUsage:
     def test_per_reply_usage_from_token_count_events(self):
@@ -514,6 +551,53 @@ class TestCodexUsage:
         assert norm[3].tool_name == "shell"
         assert norm[3].usage == {"input_tokens": 150, "output_tokens": 30}
 
+    def test_missing_token_count_inside_tool_loop_attaches_to_next_reply(self):
+        """A missing token_count before function_call_output must not steal the next reply's usage."""
+        records = [
+            {"type": "session_meta", "payload": {"id": "sess-1", "cwd": "/repo"}},
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "payload": {
+                    "type": "function_call",
+                    "name": "shell",
+                    "arguments": '{"cmd": "ls"}',
+                    "call_id": "call_1",
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "payload": {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": "file.py",
+                },
+            },
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "payload": {"type": "message", "role": "assistant", "content": "Done"},
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:04Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 200, "output_tokens": 15},
+                        "total_token_usage": {"input_tokens": 200, "output_tokens": 15},
+                    },
+                },
+            },
+        ]
+
+        norm = _normalize_codex(records)
+        tool_call = next(m for m in norm if m.tool_name == "shell")
+        done_msg = next(m for m in norm if m.content == "Done")
+        assert tool_call.usage is None
+        assert done_msg.usage == {"input_tokens": 200, "output_tokens": 15}
+
 
 class TestGrokUsage:
     def test_per_reply_usage_ignores_cumulative_end_record(self):
@@ -599,6 +683,31 @@ class TestGrokUsage:
         assert norm[1].usage == {"input_tokens": 100, "output_tokens": 20}
         assert norm[2].is_reasoning
         assert norm[2].usage == {"input_tokens": 50, "output_tokens": 10}
+
+    def test_missing_usage_inside_tool_loop_attaches_to_next_reply(self):
+        """A missing usage event before tool_call_update must not steal the next reply's usage."""
+        records = [
+            {
+                "type": "tool_call",
+                "toolName": "read",
+                "toolCallId": "tc1",
+                "rawInput": {"path": "a.py"},
+            },
+            {
+                "type": "tool_call_update",
+                "toolCallId": "tc1",
+                "status": "completed",
+                "rawOutput": {"exit_code": 0, "output_for_prompt": "ok"},
+            },
+            {"type": "text", "content": "Done"},
+            {"type": "usage", "usage": {"input_tokens": 200, "output_tokens": 15}},
+        ]
+
+        norm = _normalize_grok(records)
+        tool_call = next(m for m in norm if m.tool_name == "read")
+        done_msg = next(m for m in norm if m.content == "Done")
+        assert tool_call.usage is None
+        assert done_msg.usage == {"input_tokens": 200, "output_tokens": 15}
 
 
 class TestTranscriptCliUsage:
