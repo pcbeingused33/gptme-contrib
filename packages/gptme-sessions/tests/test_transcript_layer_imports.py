@@ -28,6 +28,7 @@ TRANSCRIPT_LAYER = {
     "archived_rows",
     "atif",
     "cc_usage",
+    "codex_results",
     "discovery",
     "github_refs",
     "gptme_fences",
