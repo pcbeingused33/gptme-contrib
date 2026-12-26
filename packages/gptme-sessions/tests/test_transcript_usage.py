@@ -409,6 +409,69 @@ class TestClaudeCodeUsage:
             assert norm_no_id[0].content == ("No id thought" if include_reasoning else "")
             assert norm_no_id[0].usage == {"input_tokens": 20, "output_tokens": 8}
 
+    def test_consecutive_reasoning_only_replies_preserve_order_and_metadata(self):
+        """Consecutive thinking-only replies keep chronological order, first ts/cwd, and accurate is_reasoning."""
+        records = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "cwd": "/repo-a",
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "First thought"}],
+                    "usage": {"input_tokens": 10, "output_tokens": 2},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01.500Z",
+                "cwd": "/repo-b",
+                "message": {
+                    "id": "m1",
+                    "role": "assistant",
+                    "content": [],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "cwd": "/repo-c",
+                "message": {
+                    "id": "m2",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Second thought"}],
+                    "usage": {"input_tokens": 20, "output_tokens": 8},
+                },
+            },
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:03Z",
+                "cwd": "/repo-d",
+                "message": {
+                    "id": "m3",
+                    "role": "assistant",
+                    "content": [],
+                    "usage": {"input_tokens": 30, "output_tokens": 1},
+                },
+            },
+        ]
+
+        norm = _normalize_cc(records, include_reasoning=False)
+        assert [m.timestamp for m in norm] == [
+            "2026-12-26T10:00:01+00:00",
+            "2026-12-26T10:00:02+00:00",
+            "2026-12-26T10:00:03+00:00",
+        ]
+        assert norm[0].cwd == "/repo-a"
+        assert norm[0].usage == {"input_tokens": 10, "output_tokens": 5}
+        assert norm[0].is_reasoning is True
+        assert norm[1].usage == {"input_tokens": 20, "output_tokens": 8}
+        assert norm[1].is_reasoning is True
+        assert norm[2].usage == {"input_tokens": 30, "output_tokens": 1}
+        assert norm[2].is_reasoning is False
+
 
 class TestCodexUsage:
     def test_per_reply_usage_from_token_count_events(self):
@@ -594,6 +657,38 @@ class TestCodexUsage:
             assert norm[0].usage == {"input_tokens": 500, "output_tokens": 10}
             assert norm[1].content == "Done."
             assert norm[1].usage == {"input_tokens": 800, "output_tokens": 25}
+
+    def test_encrypted_only_reasoning_preserves_usage_regardless_of_include_reasoning(self):
+        """A Codex reasoning item with empty summary (encrypted only) preserves usage for both include_reasoning values."""
+        records = [
+            {
+                "type": "response_item",
+                "timestamp": "2026-12-26T10:00:00Z",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [],
+                    "encrypted_content": "gAAAAAB...",
+                },
+            },
+            {
+                "type": "event_msg",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "last_token_usage": {"input_tokens": 300, "output_tokens": 12},
+                        "total_token_usage": {"input_tokens": 300, "output_tokens": 12},
+                    },
+                },
+            },
+        ]
+
+        for include_reasoning in (False, True):
+            norm = _normalize_codex(records, include_reasoning=include_reasoning)
+            assert len(norm) == 1
+            assert norm[0].is_reasoning is True
+            assert norm[0].content == ""
+            assert norm[0].usage == {"input_tokens": 300, "output_tokens": 12}
 
     def test_user_message_clears_pending_assistant_when_token_count_missing(self):
         records = [
