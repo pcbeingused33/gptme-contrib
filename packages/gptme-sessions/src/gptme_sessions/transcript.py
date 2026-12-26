@@ -743,7 +743,7 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
     """
     normalized: list[NormalizedMessage] = []
     usage_target_by_msg_id: dict[str, NormalizedMessage] = {}
-    pending_usage_by_msg_id: dict[str, dict[str, int]] = {}
+    pending_usage_by_msg_id: dict[str, tuple[int, dict[str, int], str | None, str | None]] = {}
 
     for record in msgs:
         rec_type = record.get("type", "")
@@ -818,10 +818,11 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                 elif usage is not None:
                     prev_target.usage = usage
             else:
+                pending_entry = pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None
                 effective_usage = (
                     usage
                     if usage is not None
-                    else (pending_usage_by_msg_id.get(msg_id) if msg_id is not None else None)
+                    else (pending_entry[1] if pending_entry is not None else None)
                 )
                 if effective_usage is not None:
                     if emitted:
@@ -831,7 +832,21 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
                             usage_target_by_msg_id[msg_id] = target
                             pending_usage_by_msg_id.pop(msg_id, None)
                     elif msg_id is not None:
-                        pending_usage_by_msg_id[msg_id] = effective_usage
+                        insert_idx = (
+                            pending_entry[0] if pending_entry is not None else len(normalized)
+                        )
+                        pending_usage_by_msg_id[msg_id] = (insert_idx, effective_usage, ts, cwd)
+                    else:
+                        emitted.append(
+                            NormalizedMessage(
+                                role="assistant",
+                                content="",
+                                timestamp=ts,
+                                cwd=cwd,
+                                is_reasoning=True,
+                                usage=effective_usage,
+                            )
+                        )
             normalized.extend(emitted)
 
         elif rec_type == "user":
@@ -893,6 +908,21 @@ def _normalize_cc(msgs: list[dict], *, include_reasoning: bool = False) -> list[
             if result and isinstance(result, str):
                 normalized.append(NormalizedMessage(role="system", content=result, timestamp=ts))
 
+    for insert_idx, pending_usage, pending_ts, pending_cwd in sorted(
+        pending_usage_by_msg_id.values(), key=lambda item: item[0], reverse=True
+    ):
+        normalized.insert(
+            insert_idx,
+            NormalizedMessage(
+                role="assistant",
+                content="",
+                timestamp=pending_ts,
+                cwd=pending_cwd,
+                is_reasoning=True,
+                usage=pending_usage,
+            ),
+        )
+
     return normalized
 
 
@@ -929,6 +959,8 @@ def _normalize_codex(
     normalized: list[NormalizedMessage] = []
     current_cwd: str | None = None
     pending_assistant_idx: int | None = None
+    has_hidden_reasoning = False
+    pending_hidden_reasoning_ts: str | None = None
     reply_ended = False
     last_total_usage: dict | None = None
 
@@ -954,13 +986,28 @@ def _normalize_codex(
                     if isinstance(total, dict):
                         last_total_usage = total
                     usage = _normalize_usage(info.get("last_token_usage"), _CODEX_USAGE_FIELDS)
-                    if usage is not None and pending_assistant_idx is not None:
+                    if usage is not None and (
+                        pending_assistant_idx is not None or has_hidden_reasoning
+                    ):
                         # Codex counts cached input inside input_tokens; gptme keeps them apart.
                         if "input_tokens" in usage:
                             cached = usage.get("cache_read_tokens", 0)
                             usage["input_tokens"] = max(0, usage["input_tokens"] - cached)
-                        normalized[pending_assistant_idx].usage = usage
-                        pending_assistant_idx = None
+                        if pending_assistant_idx is not None:
+                            normalized[pending_assistant_idx].usage = usage
+                            pending_assistant_idx = None
+                        else:
+                            normalized.append(
+                                NormalizedMessage(
+                                    role="assistant",
+                                    content="",
+                                    timestamp=pending_hidden_reasoning_ts or ts,
+                                    is_reasoning=True,
+                                    usage=usage,
+                                )
+                            )
+                        has_hidden_reasoning = False
+                        pending_hidden_reasoning_ts = None
                         reply_ended = False
             continue
 
@@ -968,19 +1015,29 @@ def _normalize_codex(
             payload = record.get("payload") or {}
             payload_type = payload.get("type", "")
 
-            if payload_type == "reasoning" and include_reasoning:
-                summary = codex_summary(payload)
-                if summary:
-                    normalized.append(
-                        NormalizedMessage(
-                            role="assistant", content=summary, timestamp=ts, is_reasoning=True
+            if payload_type == "reasoning":
+                if include_reasoning:
+                    summary = codex_summary(payload)
+                    if summary:
+                        normalized.append(
+                            NormalizedMessage(
+                                role="assistant", content=summary, timestamp=ts, is_reasoning=True
+                            )
                         )
-                    )
+                        if reply_ended:
+                            pending_assistant_idx = None
+                            reply_ended = False
+                        if pending_assistant_idx is None:
+                            pending_assistant_idx = len(normalized) - 1
+                        has_hidden_reasoning = False
+                        pending_hidden_reasoning_ts = None
+                else:
                     if reply_ended:
                         pending_assistant_idx = None
                         reply_ended = False
                     if pending_assistant_idx is None:
-                        pending_assistant_idx = len(normalized) - 1
+                        has_hidden_reasoning = True
+                        pending_hidden_reasoning_ts = ts
             elif payload_type == "message":
                 role = payload.get("role", "assistant")
                 # content can be a list of content blocks or a plain string
@@ -1001,6 +1058,8 @@ def _normalize_codex(
                 normalized.append(NormalizedMessage(role=role, content=content, timestamp=ts))
                 if role == "user":
                     pending_assistant_idx = None
+                    has_hidden_reasoning = False
+                    pending_hidden_reasoning_ts = None
                     reply_ended = False
                 elif role == "assistant":
                     if reply_ended:
@@ -1011,6 +1070,8 @@ def _normalize_codex(
                         or normalized[pending_assistant_idx].is_reasoning
                     ):
                         pending_assistant_idx = len(normalized) - 1
+                    has_hidden_reasoning = False
+                    pending_hidden_reasoning_ts = None
 
             elif payload_type in ("function_call", "custom_tool_call"):
                 tool_name = payload.get("name", "")
@@ -1046,6 +1107,8 @@ def _normalize_codex(
                     reply_ended = False
                 if pending_assistant_idx is None or normalized[pending_assistant_idx].is_reasoning:
                     pending_assistant_idx = len(normalized) - 1
+                has_hidden_reasoning = False
+                pending_hidden_reasoning_ts = None
 
             elif payload_type in ("function_call_output", "custom_tool_call_output"):
                 output, is_error = _codex_output_text(payload.get("output") or "")

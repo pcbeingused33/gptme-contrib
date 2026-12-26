@@ -360,6 +360,55 @@ class TestClaudeCodeUsage:
             assert with_usage[0].usage == {"input_tokens": 100, "output_tokens": 25}
             assert all(m.usage is None for m in norm if m.is_reasoning)
 
+    def test_reasoning_only_reply_preserves_usage_when_reasoning_hidden(self):
+        """A thinking-only CC reply (with or without message.id) emits a placeholder carrying usage."""
+        records_with_id = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "cwd": "/repo",
+                "message": {
+                    "id": "msg_only_think",
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "Interrupted thought"}],
+                    "usage": {"input_tokens": 10, "output_tokens": 5},
+                },
+            },
+            {
+                "type": "user",
+                "timestamp": "2026-12-26T10:00:02Z",
+                "message": {"role": "user", "content": "Continue"},
+            },
+        ]
+        records_without_id = [
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-26T10:00:01Z",
+                "cwd": "/repo",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "thinking", "thinking": "No id thought"}],
+                    "usage": {"input_tokens": 20, "output_tokens": 8},
+                },
+            },
+        ]
+
+        for include_reasoning in (False, True):
+            norm = _normalize_cc(records_with_id, include_reasoning=include_reasoning)
+            assert len(norm) == 2
+            assert norm[0].role == "assistant"
+            assert norm[0].is_reasoning is True
+            assert norm[0].content == ("Interrupted thought" if include_reasoning else "")
+            assert norm[0].usage == {"input_tokens": 10, "output_tokens": 5}
+            assert norm[0].cwd == "/repo"
+            assert norm[1].role == "user"
+
+            norm_no_id = _normalize_cc(records_without_id, include_reasoning=include_reasoning)
+            assert len(norm_no_id) == 1
+            assert norm_no_id[0].is_reasoning is True
+            assert norm_no_id[0].content == ("No id thought" if include_reasoning else "")
+            assert norm_no_id[0].usage == {"input_tokens": 20, "output_tokens": 8}
+
 
 class TestCodexUsage:
     def test_per_reply_usage_from_token_count_events(self):
@@ -537,9 +586,14 @@ class TestCodexUsage:
             },
         ]
 
-        norm = _normalize_codex(records, include_reasoning=False)
-        assert len(norm) == 1
-        assert norm[0].usage == {"input_tokens": 800, "output_tokens": 25}
+        for include_reasoning in (False, True):
+            norm = _normalize_codex(records, include_reasoning=include_reasoning)
+            assert len(norm) == 2
+            assert norm[0].is_reasoning is True
+            assert norm[0].content == ("Thinking" if include_reasoning else "")
+            assert norm[0].usage == {"input_tokens": 500, "output_tokens": 10}
+            assert norm[1].content == "Done."
+            assert norm[1].usage == {"input_tokens": 800, "output_tokens": 25}
 
     def test_user_message_clears_pending_assistant_when_token_count_missing(self):
         records = [
